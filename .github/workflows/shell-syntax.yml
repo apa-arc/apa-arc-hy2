@@ -1,0 +1,27 @@
+name: Shell syntax checks
+
+on:
+  push:
+    branches:
+      - main
+      - maintenance/**
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  bash-syntax:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check installer syntax
+        run: bash -n install.sh
+      - name: Check embedded updater syntax
+        run: |
+          awk '
+            /^  cat >\/usr\/local\/sbin\/sing-box-update <<'\''UPDATE'\''$/ { inside=1; next }
+            inside && /^UPDATE$/ { exit }
+            inside { print }
+          ' install.sh > /tmp/sing-box-update.sh
+          test -s /tmp/sing-box-update.sh
+          bash -n /tmp/sing-box-update.sh
