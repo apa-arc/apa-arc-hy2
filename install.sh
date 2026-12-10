@@ -66,46 +66,22 @@ detect_os(){
 }
 install_deps(){
   local -a missing=()
-  local pkg cmd
-  # Check each required command first; only install packages whose commands are absent.
-  local -a required_cmds=(curl jq openssl tar gzip ip bash ss)
-  local -a package_names=(curl jq openssl tar gzip iproute2 bash iproute2)
-  for i in "${!required_cmds[@]}"; do
-    cmd="${required_cmds[$i]}"
-    if ! command -v "$cmd" >/dev/null 2>&1; then
-      missing+=("${package_names[$i]}")
-    fi
+  local cmd
+  for cmd in curl jq openssl tar gzip bash; do
+    command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
   done
-  # CA certificates are needed for HTTPS downloads even when curl already exists.
-  if [[ ! -s /etc/ssl/certs/ca-certificates.crt && ! -s /etc/ssl/cert.pem ]]; then
-    missing+=(ca-certificates)
-  fi
-  if (("${#missing[@]}" == 0)); then
-    say "依赖检测完成：curl、jq、openssl、CA 证书、tar、gzip、ip、ss、bash 均已存在，跳过依赖安装。"
-    return 0
-  fi
-  say "缺少依赖：${missing[*]}；只安装缺少的组件。"
+  if [[ ! -s /etc/ssl/certs/ca-certificates.crt && ! -s /etc/ssl/cert.pem ]]; then missing+=(ca-certificates); fi
+  if (("${#missing[@]}" == 0)); then say "HY2 所需依赖均已存在，跳过依赖安装。"; return 0; fi
+  say "只补齐 HY2 所需依赖：${missing[*]}"
   case "$PM" in
-    apt)
-      export DEBIAN_FRONTEND=noninteractive
-      apt-get update -y
-      apt-get install -y "${missing[@]}"
-      ;;
-    apk)
-      apk add --no-cache "${missing[@]}"
-      ;;
-    dnf)
-      dnf install -y "${missing[@]/iproute2/iproute}"
-      ;;
-    yum)
-      yum install -y "${missing[@]/iproute2/iproute}"
-      ;;
+    apt) export DEBIAN_FRONTEND=noninteractive; apt-get update -y; apt-get install -y "${missing[@]}" ;;
+    apk) apk add --no-cache "${missing[@]}" ;;
+    dnf) dnf install -y "${missing[@]}" ;;
+    yum) yum install -y "${missing[@]}" ;;
   esac
-  for cmd in "${required_cmds[@]}"; do
-    command -v "$cmd" >/dev/null 2>&1 || die "依赖安装后仍缺少命令：$cmd"
-  done
+  for cmd in curl jq openssl tar gzip bash; do command -v "$cmd" >/dev/null 2>&1 || die "依赖安装后仍缺少命令：$cmd"; done
   [[ -s /etc/ssl/certs/ca-certificates.crt || -s /etc/ssl/cert.pem ]] || die "CA 证书安装后仍不可用"
-  say "缺失依赖已补齐。"
+  say "HY2 依赖已准备完成。"
 }
 detect_ips(){
   IPV4="$(curl -4fsS --max-time 8 https://api.ipify.org 2>/dev/null || true)"
@@ -161,53 +137,12 @@ port_is_listening(){
 }
 
 choose_port(){
-  echo "端口分配方式："
-  echo "1) 递进模式：输入 HY2 起始端口，VLESS/Trojan 自动 +10/+20"
-  echo "2) 分别指定：分别输入 HY2、VLESS Reality、Trojan TLS 端口"
-  local mode
-  mode="$(ask '请选择 [1/2，默认1]：' 1)"
   local raw
-  case "$mode" in
-    1)
-      raw="$(ask '请输入起始端口（HY2 使用此端口，VLESS/Trojan 自动递增 10/20）：')"
-      [[ "$raw" =~ ^[0-9]+$ ]] || die "端口必须是数字"
-      PORT=$((10#$raw))
-      ((PORT>=1 && PORT<=65515)) || die "起始端口必须为 1-65515，确保递增 20 后不超过 65535"
-      VLESS_PORT=$((PORT + 10))
-      TROJAN_PORT=$((PORT + 20))
-      ;;
-    2)
-      raw="$(ask '请输入 HY2 UDP 端口：')"
-      [[ "$raw" =~ ^[0-9]+$ ]] || die "HY2 端口必须是数字"
-      PORT=$((10#$raw))
-      ((PORT>=1 && PORT<=65535)) || die "HY2 端口必须为 1-65535"
-
-      raw="$(ask '请输入 VLESS Reality TCP 端口：')"
-      [[ "$raw" =~ ^[0-9]+$ ]] || die "VLESS Reality 端口必须是数字"
-      VLESS_PORT=$((10#$raw))
-      ((VLESS_PORT>=1 && VLESS_PORT<=65535)) || die "VLESS Reality 端口必须为 1-65535"
-
-      raw="$(ask '请输入 Trojan TLS TCP 端口：')"
-      [[ "$raw" =~ ^[0-9]+$ ]] || die "Trojan TLS 端口必须是数字"
-      TROJAN_PORT=$((10#$raw))
-      ((TROJAN_PORT>=1 && TROJAN_PORT<=65535)) || die "Trojan TLS 端口必须为 1-65535"
-
-      # VLESS and Trojan both use TCP and cannot bind the same address/port.
-      ((VLESS_PORT != TROJAN_PORT)) || die "VLESS Reality 和 Trojan TLS 都使用 TCP，不能指定相同端口"
-      ;;
-    *)
-      die "选择无效，请输入 1 或 2"
-      ;;
-  esac
-  port_is_listening udp "$PORT" && die "HY2 UDP 端口 $PORT 已被其他程序占用"
-  port_is_listening tcp "$VLESS_PORT" && die "VLESS Reality TCP 端口 $VLESS_PORT 已被其他程序占用"
-  port_is_listening tcp "$TROJAN_PORT" && die "Trojan TLS TCP 端口 $TROJAN_PORT 已被其他程序占用"
-  say "端口分配：HY2 UDP=$PORT，VLESS Reality TCP=$VLESS_PORT，Trojan TLS TCP=$TROJAN_PORT（已检查监听冲突）"
-}
-choose_protocols(){
-  say "将配置协议节点：VLESS Reality、Trojan TLS（端口由起始端口自动递增分配）"
-  REALITY_SNI="$(ask 'VLESS Reality 伪装 SNI [默认www.microsoft.com]：' www.microsoft.com)"
-  [[ "$REALITY_SNI" == *.* && "$REALITY_SNI" != *://* ]] || die "Reality SNI 格式不正确"
+  raw="$(ask '请输入 HY2 UDP 端口（默认 443）：' 443)"
+  [[ "$raw" =~ ^[0-9]+$ ]] || die "HY2 端口必须是数字"
+  PORT=$((10#$raw))
+  ((PORT>=1 && PORT<=65535)) || die "HY2 UDP 端口必须为 1-65535"
+  say "仅配置 HY2：UDP 端口=$PORT"
 }
 choose_auth(){
   echo "证书方式："
@@ -302,25 +237,17 @@ configure_service(){
   mkdir -p "$CONF_DIR" "$EXPORT_DIR" "$BACKUP_DIR"
   PASSWORD="$(openssl rand -hex 18)"
   OBFS_PASSWORD="$(openssl rand -hex 18)"
-  VLESS_UUID="$(cat /proc/sys/kernel/random/uuid)"
-  TROJAN_PASSWORD="$(openssl rand -hex 20)"
-  REALITY_KEYS="$("$BIN" generate reality-keypair)"
-  REALITY_PRIVATE="$(printf '%s\n' "$REALITY_KEYS" | awk -F': *' '/PrivateKey/{print $2; exit}')"
-  REALITY_PUBLIC="$(printf '%s\n' "$REALITY_KEYS" | awk -F': *' '/PublicKey/{print $2; exit}')"
-  REALITY_SHORT_ID="$(openssl rand -hex 4)"
-  [[ -n "$REALITY_PRIVATE" && -n "$REALITY_PUBLIC" ]] || die "Reality 密钥生成失败，请检查 sing-box 版本"
   local listen
   listen="$([[ "$IP_FAMILY" == ipv6 ]] && echo '::' || echo '0.0.0.0')"
-  jq -n --arg listen "$listen" --argjson hy2port "$PORT" --arg hy2pass "$PASSWORD" --arg obfs "$OBFS_PASSWORD" \
-    --arg cert "$CERT" --arg key "$KEY" --argjson vport "$VLESS_PORT" --arg uuid "$VLESS_UUID" \
-    --arg rpriv "$REALITY_PRIVATE" --arg rsid "$REALITY_SHORT_ID" --arg rsni "$REALITY_SNI" \
-    --arg tpass "$TROJAN_PASSWORD" --argjson tp "$TROJAN_PORT" \
+  jq -n --arg listen "$listen" --argjson port "$PORT" --arg password "$PASSWORD" \
+    --arg obfs "$OBFS_PASSWORD" --arg cert "$CERT" --arg key "$KEY" \
     '{
-      log:{level:"info",timestamp:true},
+      log:{level:"warn",timestamp:true},
       inbounds:[
-        {type:"hysteria2",tag:"hy2-in",listen:$listen,listen_port:$hy2port,users:[{password:$hy2pass}],obfs:{type:"salamander",password:$obfs},tls:{enabled:true,certificate_path:$cert,key_path:$key}},
-        {type:"vless",tag:"vless-reality-in",listen:$listen,listen_port:$vport,users:[{uuid:$uuid,flow:"xtls-rprx-vision"}],tls:{enabled:true,server_name:$rsni,reality:{enabled:true,handshake:{server:$rsni,server_port:443},private_key:$rpriv,short_id:[$rsid]}}},
-        {type:"trojan",tag:"trojan-in",listen:$listen,listen_port:$tp,users:[{password:$tpass}],tls:{enabled:true,certificate_path:$cert,key_path:$key}}
+        {type:"hysteria2",tag:"hy2-in",listen:$listen,listen_port:$port,
+         users:[{password:$password}],
+         obfs:{type:"salamander",password:$obfs},
+         tls:{enabled:true,certificate_path:$cert,key_path:$key}}
       ],
       outbounds:[{type:"direct",tag:"direct"}]
     }' > "$CONF"
@@ -329,7 +256,7 @@ configure_service(){
   if has systemctl; then
     cat >/etc/systemd/system/sing-box.service <<'UNIT'
 [Unit]
-Description=sing-box service
+Description=sing-box HY2 service
 After=network-online.target
 Wants=network-online.target
 [Service]
@@ -339,7 +266,7 @@ AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
 ExecStart=/usr/local/bin/sing-box run -c /etc/sing-box/config.json
 Restart=on-failure
 RestartSec=5s
-LimitNOFILE=infinity
+LimitNOFILE=65535
 [Install]
 WantedBy=multi-user.target
 UNIT
@@ -363,38 +290,23 @@ INIT
     die "未检测到 systemd/OpenRC，已安装文件但无法注册服务"
   fi
 }
-
 write_clients(){
   local uri_host="$NODE_HOST"
   [[ "$uri_host" == *:* ]] && uri_host="[$uri_host]"
-  local qpass qobfs qsni qtpass qrsni
+  local qpass qobfs qsni
   qpass="$(urlencode "$PASSWORD")"; qobfs="$(urlencode "$OBFS_PASSWORD")"; qsni="$(urlencode "$SNI")"
-  qtpass="$(urlencode "$TROJAN_PASSWORD")"; qrsni="$(urlencode "$REALITY_SNI")"
-  local insecure_param=""; $INSECURE && insecure_param="&insecure=1"
-  # Write each protocol to a fresh temporary file, then atomically replace it.
-  # This prevents stale/legacy blank entries from surviving a previous install.
+  local insecure_param=""
+  $INSECURE && insecure_param="&insecure=1"
   printf 'hysteria2://%s@%s:%s/?obfs=salamander&obfs-password=%s&sni=%s%s#HY2\n' \
     "$qpass" "$uri_host" "$PORT" "$qobfs" "$qsni" "$insecure_param" > "$EXPORT_DIR/hy2.txt.tmp"
-  printf 'vless://%s@%s:%s?encryption=none&flow=xtls-rprx-vision&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=tcp#VLESS-Reality\n' \
-    "$VLESS_UUID" "$uri_host" "$VLESS_PORT" "$qrsni" "$REALITY_PUBLIC" "$REALITY_SHORT_ID" > "$EXPORT_DIR/vless-reality.txt.tmp"
-  printf 'trojan://%s@%s:%s?security=tls&sni=%s%s#Trojan-TLS\n' \
-    "$qtpass" "$uri_host" "$TROJAN_PORT" "$qsni" "$insecure_param" > "$EXPORT_DIR/trojan.txt.tmp"
   mv -f "$EXPORT_DIR/hy2.txt.tmp" "$EXPORT_DIR/hy2.txt"
-  mv -f "$EXPORT_DIR/vless-reality.txt.tmp" "$EXPORT_DIR/vless-reality.txt"
-  mv -f "$EXPORT_DIR/trojan.txt.tmp" "$EXPORT_DIR/trojan.txt"
-  # Rebuild the combined file from the three freshly replaced single-node files.
-  cat "$EXPORT_DIR/hy2.txt" "$EXPORT_DIR/vless-reality.txt" "$EXPORT_DIR/trojan.txt" > "$EXPORT_DIR/all-nodes.txt"
-  [[ "$(wc -l < "$EXPORT_DIR/all-nodes.txt")" -eq 3 ]] || die "节点集合异常：预期 3 行有效节点"
-  [[ -s "$EXPORT_DIR/all-nodes.txt" ]] || die "节点集合生成失败：all-nodes.txt 为空"
+  cp "$EXPORT_DIR/hy2.txt" "$EXPORT_DIR/all-nodes.txt"
+  [[ "$(wc -l < "$EXPORT_DIR/all-nodes.txt")" -eq 1 ]] || die "HY2 节点导出异常"
   base64 < "$EXPORT_DIR/all-nodes.txt" | tr -d '\n' > "$EXPORT_DIR/subscription.txt"
-  jq -n --arg host "$NODE_HOST" --argjson hp "$PORT" --arg hpass "$PASSWORD" --arg obfs "$OBFS_PASSWORD" --arg hsni "$SNI" --argjson insecure "$INSECURE" \
-    --arg uuid "$VLESS_UUID" --argjson vp "$VLESS_PORT" --arg rsni "$REALITY_SNI" --arg rpub "$REALITY_PUBLIC" --arg rsid "$REALITY_SHORT_ID" \
-    --arg tpass "$TROJAN_PASSWORD" --argjson tp "$TROJAN_PORT" \
-    '{outbounds:[
-      {type:"hysteria2",tag:"HY2",server:$host,server_port:$hp,password:$hpass,obfs:{type:"salamander",password:$obfs},tls:{enabled:true,server_name:$hsni,insecure:$insecure}},
-      {type:"vless",tag:"VLESS-Reality",server:$host,server_port:$vp,uuid:$uuid,flow:"xtls-rprx-vision",tls:{enabled:true,server_name:$rsni,utls:{enabled:true,fingerprint:"chrome"},reality:{enabled:true,public_key:$rpub,short_id:$rsid}}},
-      {type:"trojan",tag:"Trojan-TLS",server:$host,server_port:$tp,password:$tpass,tls:{enabled:true,server_name:$hsni,insecure:$insecure}}
-    ]}' > "$EXPORT_DIR/sing-box-client.json"
+  jq -n --arg host "$NODE_HOST" --argjson port "$PORT" --arg password "$PASSWORD" \
+    --arg obfs "$OBFS_PASSWORD" --arg sni "$SNI" --argjson insecure "$INSECURE" \
+    '{outbounds:[{type:"hysteria2",tag:"HY2",server:$host,server_port:$port,password:$password,obfs:{type:"salamander",password:$obfs},tls:{enabled:true,server_name:$sni,insecure:$insecure}}]}' \
+    > "$EXPORT_DIR/sing-box-client.json"
   cat >"$EXPORT_DIR/clash-meta.yaml" <<EOF
 proxies:
   - name: HY2
@@ -406,30 +318,10 @@ proxies:
     obfs-password: "$OBFS_PASSWORD"
     sni: "$SNI"
     skip-cert-verify: $INSECURE
-  - name: VLESS-Reality
-    type: vless
-    server: $NODE_HOST
-    port: $VLESS_PORT
-    uuid: $VLESS_UUID
-    network: tcp
-    tls: true
-    servername: $REALITY_SNI
-    client-fingerprint: chrome
-    flow: xtls-rprx-vision
-    reality-opts:
-      public-key: $REALITY_PUBLIC
-      short-id: $REALITY_SHORT_ID
-  - name: Trojan-TLS
-    type: trojan
-    server: $NODE_HOST
-    port: $TROJAN_PORT
-    password: "$TROJAN_PASSWORD"
-    sni: $SNI
-    skip-cert-verify: $INSECURE
 EOF
+  rm -f "$EXPORT_DIR/vless-reality.txt" "$EXPORT_DIR/trojan.txt"
   chmod 600 "$EXPORT_DIR"/*
 }
-
 tune_kernel(){
   say "应用基础网络优化（不强制修改不支持的内核参数）"
   mkdir -p /etc/sysctl.d
@@ -552,57 +444,38 @@ install_jd_command(){
   cat >/usr/local/bin/jd <<'JD'
 #!/usr/bin/env bash
 set -euo pipefail
-FILE=/root/sing-box/all-nodes.txt
+FILE=/root/sing-box/hy2.txt
 case "${1:-show}" in
   show|nodes)
-    echo "========== sing-box 节点列表 =========="
-    if [[ ! -s "$FILE" ]]; then
-      echo "节点集合不存在或为空：$FILE"
-      exit 1
-    fi
-    # Read the combined list exactly once; discard malformed/empty entries
-    # and keep at most one complete URI for each supported protocol.
-    awk '
-      /^(hysteria2|vless|trojan):\/\// {
-        scheme=$0
-        sub(/:\/\/.*/, "", scheme)
-        if ($0 !~ /@[^:]+:[0-9]+/) next
-        if (scheme == "hysteria2" && $0 !~ /obfs-password=[^&]+/) next
-        if (scheme == "vless" && ($0 !~ /pbk=[^&]+/ || $0 !~ /sid=[^&]+/)) next
-        if (scheme == "trojan" && $0 !~ /security=tls/) next
-        if (seen[scheme]++) next
-        print
-      }
-    ' "$FILE"
-    echo
-    echo "共显示有效节点；每种协议最多一条。"
+    echo "========== HY2 节点 =========="
+    [[ -s "$FILE" ]] || { echo "HY2 节点文件不存在或为空：$FILE"; exit 1; }
+    grep -E '^hysteria2://' "$FILE" | head -n 1
     ;;
-  *)
-    echo "用法：jd（显示全部节点）或 jd nodes"
-    exit 2
-    ;;
+  *) echo "用法：jd（显示 HY2 节点）或 jd nodes"; exit 2 ;;
 esac
 JD
   chmod 0755 /usr/local/bin/jd
-  say "节点查看命令已安装：输入 jd 即可显示有效节点（每种协议仅一条）。"
+  say "HY2 节点查看命令已安装：输入 jd 即可显示节点链接。"
 }
-
 show_result(){
   echo
-  say "安装完成"
+  say "HY2 安装完成"
   echo "节点地址：$NODE_HOST"
+  echo "UDP 端口：$PORT"
   echo "密码：$PASSWORD"
+  echo "混淆方式：Salamander"
   echo "混淆密码：$OBFS_PASSWORD"
   echo "证书验证跳过：$INSECURE"
-  echo "===== 三协议节点链接（每种协议仅一条）====="
-  cat "$EXPORT_DIR/all-nodes.txt"
+  echo "===== HY2 节点链接 ====="
+  cat "$EXPORT_DIR/hy2.txt"
   echo
-  echo "节点链接集合：$EXPORT_DIR/all-nodes.txt"
+  echo "HY2 节点：$EXPORT_DIR/hy2.txt"
+  echo "Base64 订阅：$EXPORT_DIR/subscription.txt"
   echo "sing-box 客户端配置：$EXPORT_DIR/sing-box-client.json"
   echo "Clash Meta 配置：$EXPORT_DIR/clash-meta.yaml"
   echo "服务状态：systemctl status sing-box（OpenRC 使用 rc-service sing-box status）"
   echo "更新命令：/usr/local/sbin/sing-box-update"
-  echo "注意：自签名 IP 证书对应的 HY2/Trojan 客户端配置已设置 insecure=true；VLESS Reality 使用独立密钥。"
+  echo "此版本只运行 Hysteria2。"
 }
 main(){
   need_root
@@ -611,7 +484,6 @@ main(){
   detect_ips
   choose_host
   choose_port
-  choose_protocols
   choose_auth
   if [[ -x "$BIN" ]] && "$BIN" version >/dev/null 2>&1; then
     local installed_ver
