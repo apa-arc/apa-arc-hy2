@@ -10,14 +10,14 @@ umask 077
 if [[ "${APA_ARC_INSTALLER_UPDATED:-0}" != "1" ]]; then
   _self_tmp="$(mktemp)"
   _self_url="https://raw.githubusercontent.com/apa-arc/apa-arc-hy2/main/install.sh"
-  if has curl; then
+  if command -v curl >/dev/null 2>&1; then
     if ! curl -fsSL --retry 3 --retry-all-errors --connect-timeout 10 \
         -H "Cache-Control: no-cache" "${_self_url}?_=$(date +%s)" -o "$_self_tmp"; then
       echo "[HY2] 无法从 GitHub 获取最新版安装脚本，已停止；请检查网络后重试。" >&2
       rm -f "$_self_tmp"
       exit 1
     fi
-  elif has wget; then
+  elif command -v wget >/dev/null 2>&1; then
     if ! wget -q --tries=3 --timeout=10 -O "$_self_tmp" "${_self_url}?_=$(date +%s)"; then
       echo "[HY2] wget 无法获取最新版安装脚本，已停止；请检查网络后重试。" >&2
       rm -f "$_self_tmp"
@@ -131,6 +131,32 @@ prepare_low_memory_host(){
   if (( mem_mb <= 160 && swap_total < 128 )); then
     die "小内存 VPS 没有足够 Swap，停止安装。"
   fi
+}
+# Read-only VPS resource report. This command never creates swap or edits system files.
+check_vps(){
+  local host_mem_mb mem_mb root_free tmp_free swap_total status=0
+  detect_os
+  read -r host_mem_mb mem_mb <<< "$(effective_memory_mb)"
+  root_free="$(df -Pm / | awk 'NR==2 {print $4}')"
+  tmp_free="$(df -Pm /var/tmp 2>/dev/null | awk 'NR==2 {print $4}')"
+  [[ "$tmp_free" =~ ^[0-9]+$ ]] || tmp_free="$root_free"
+  swap_total="$(awk '/SwapTotal:/ {print int($2/1024)}' /proc/meminfo)"
+  echo
+  say "VPS 资源预检（只读，不会修改系统）"
+  printf '物理内存：%s MiB\n有效内存上限：%s MiB\n根分区可用：%s MiB\n/var/tmp 可用：%s MiB\n当前 Swap：%s MiB\n' "$host_mem_mb" "$mem_mb" "$root_free" "$tmp_free" "$swap_total"
+  if (( mem_mb < 80 )); then warn "内存低于 80 MiB，禁止安装"; status=1
+  elif (( mem_mb <= 160 && swap_total < 128 )); then
+    if (( root_free < 600 )); then warn "小内存机器需要 256 MiB Swap，但根分区不足 600 MiB"; status=1
+    else warn "内存偏低；正式安装时会尝试创建 256 MiB Swap（需内核允许 swapon）"; fi
+  fi
+  if (( root_free < 450 )); then warn "根分区低于 450 MiB 安全线"; status=1; fi
+  if (( tmp_free < 120 )); then warn "/var/tmp 可用空间低于 120 MiB"; status=1; fi
+  if (( status == 0 )); then
+    say "基础资源检查通过；这不代表依赖安装、下载或服务启动一定成功。"
+  else
+    warn "资源检查未通过，建议先处理上述问题再安装。"
+  fi
+  return "$status"
 }
 install_deps(){
   local -a missing=()
@@ -582,9 +608,10 @@ main(){
 }
 case "${1:-install}" in
   install) main ;;
+  preflight) check_vps ;;
   repair-update) need_root; install_update_timer; say "更新脚本已重新安装；现有节点配置和密码未更改。" ;;
   install-jd) need_root; install_jd_command ;;
   update) need_root; /usr/local/sbin/sing-box-update ;;
   status) systemctl status sing-box --no-pager 2>/dev/null || rc-service sing-box status ;;
-  *) echo "用法：bash install.sh [install|install-jd|repair-update|update|status]"; exit 2 ;;
+  *) echo "用法：bash install.sh [install|preflight|install-jd|repair-update|update|status]"; exit 2 ;;
 esac
