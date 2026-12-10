@@ -8,12 +8,23 @@ umask 077
 # Fail closed: never continue with an old copy if the update check fails.
 # The guard prevents the freshly downloaded copy from checking itself again.
 if [[ "${APA_ARC_INSTALLER_UPDATED:-0}" != "1" ]]; then
-  command -v curl >/dev/null 2>&1 || { echo "[HY2] 缺少 curl，无法获取最新版安装脚本，已停止。" >&2; exit 1; }
   _self_tmp="$(mktemp)"
   _self_url="https://raw.githubusercontent.com/apa-arc/apa-arc-hy2/main/install.sh"
-  if ! curl -fsSL --retry 3 --retry-all-errors --connect-timeout 10 \
-      -H "Cache-Control: no-cache" "${_self_url}?_=$(date +%s)" -o "$_self_tmp"; then
-    echo "[HY2] 无法从 GitHub 获取最新版安装脚本，已停止；请检查网络后重试。" >&2
+  if has curl; then
+    if ! curl -fsSL --retry 3 --retry-all-errors --connect-timeout 10 \
+        -H "Cache-Control: no-cache" "${_self_url}?_=$(date +%s)" -o "$_self_tmp"; then
+      echo "[HY2] 无法从 GitHub 获取最新版安装脚本，已停止；请检查网络后重试。" >&2
+      rm -f "$_self_tmp"
+      exit 1
+    fi
+  elif has wget; then
+    if ! wget -q --tries=3 --timeout=10 -O "$_self_tmp" "${_self_url}?_=$(date +%s)"; then
+      echo "[HY2] wget 无法获取最新版安装脚本，已停止；请检查网络后重试。" >&2
+      rm -f "$_self_tmp"
+      exit 1
+    fi
+  else
+    echo "[HY2] 缺少 curl 和 wget，无法安全获取最新版安装脚本。请先安装其中一个后重试。" >&2
     rm -f "$_self_tmp"
     exit 1
   fi
@@ -66,20 +77,39 @@ detect_os(){
 }
 # Preflight for very small VPS plans (e.g. 128 MiB RAM / 1 GiB disk).
 # A 256 MiB disk-backed swap is a safety net, not a substitute for real RAM.
-prepare_low_memory_host(){
-  local mem_mb avail_mb swap_total
-  mem_mb="$(awk '/MemTotal:/ {print int($2/1024)}' /proc/meminfo)"
-  avail_mb="$(df -Pm / | awk 'NR==2 {print $4}')"
-  swap_total="$(awk '/SwapTotal:/ {print int($2/1024)}' /proc/meminfo)"
-  say "资源检查：内存 ${mem_mb} MiB；根分区可用 ${avail_mb} MiB；现有 Swap ${swap_total} MiB"
-  (( mem_mb >= 80 )) || die "可用物理内存配置过低（检测到 ${mem_mb} MiB），停止安装以免系统失去响应。"
-  (( avail_mb >= 450 )) || die "根分区可用空间不足 450 MiB（当前 ${avail_mb} MiB）；请先清理磁盘。"
-  if (( mem_mb <= 160 && swap_total < 128 )); then
-    (( avail_mb >= 600 )) || die "128M 小内存机器需要额外 Swap，但磁盘可用空间不足 600 MiB；请先扩容或清理磁盘。"
-    if [[ -e /swapfile ]]; then
-      die "/swapfile 已存在但未被识别为活动 Swap；为避免覆盖数据，停止自动创建。"
+# Read effective memory, including cgroup v1/v2 container limits.
+effective_memory_mb(){
+  local host_kb limit_kb path value candidate
+  host_kb="$(awk '/MemTotal:/ {print $2; exit}' /proc/meminfo)"
+  limit_kb="$host_kb"
+  for path in /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory/memory.limit_in_bytes; do
+    [[ -r "$path" ]] || continue
+    value="$(cat "$path" 2>/dev/null || true)"
+    [[ "$value" =~ ^[0-9]+$ ]] || continue
+    if (( value > 0 && value < 9000000000000000000 )); then
+      candidate=$((value / 1024))
+      (( candidate > 0 && candidate < limit_kb )) && limit_kb="$candidate"
     fi
-    say "检测到小内存且没有 Swap，尝试创建 256 MiB 磁盘 Swap..."
+  done
+  printf '%s %s\n' "$((host_kb / 1024))" "$((limit_kb / 1024))"
+}
+# Preflight for small VPS plans. Disk-backed swap is only a safety net.
+prepare_low_memory_host(){
+  local host_mem_mb mem_mb avail_mb tmp_avail_mb swap_total mem_info
+  mem_info="$(effective_memory_mb)"
+  read -r host_mem_mb mem_mb <<< "$mem_info"
+  avail_mb="$(df -Pm / | awk 'NR==2 {print $4}')"
+  tmp_avail_mb="$(df -Pm /var/tmp 2>/dev/null | awk 'NR==2 {print $4}')"
+  [[ "$tmp_avail_mb" =~ ^[0-9]+$ ]] || tmp_avail_mb="$avail_mb"
+  swap_total="$(awk '/SwapTotal:/ {print int($2/1024)}' /proc/meminfo)"
+  say "VPS 配置检查：物理内存 ${host_mem_mb} MiB；有效内存上限 ${mem_mb} MiB；根分区可用 ${avail_mb} MiB；/var/tmp 可用 ${tmp_avail_mb} MiB；现有 Swap ${swap_total} MiB"
+  (( mem_mb >= 80 )) || die "有效内存上限仅 ${mem_mb} MiB（含容器限制），低于 80 MiB 安全线，停止安装。"
+  (( avail_mb >= 450 )) || die "根分区可用空间不足 450 MiB（当前 ${avail_mb} MiB）；请先清理磁盘。"
+  (( tmp_avail_mb >= 120 )) || die "/var/tmp 所在分区可用空间不足 120 MiB（当前 ${tmp_avail_mb} MiB），无法安全下载 sing-box。"
+  if (( mem_mb <= 160 && swap_total < 128 )); then
+    (( avail_mb >= 600 )) || die "小内存机器需要额外 Swap，但根分区可用空间不足 600 MiB；请先扩容或清理磁盘。"
+    [[ ! -e /swapfile ]] || die "/swapfile 已存在但未被识别为活动 Swap；为避免覆盖数据，停止自动创建。"
+    say "检测到小内存且没有足够 Swap，尝试创建 256 MiB 磁盘 Swap..."
     if has fallocate; then
       fallocate -l 256M /swapfile || die "创建 Swap 文件失败；请检查磁盘空间。"
     else
@@ -88,7 +118,7 @@ prepare_low_memory_host(){
     chmod 600 /swapfile
     if ! mkswap /swapfile >/dev/null || ! swapon /swapfile; then
       rm -f /swapfile
-      die "当前 VPS/容器不允许启用 Swap。128M 内存下不建议继续安装，请在服务商面板启用 Swap 后重试。"
+      die "当前 VPS/容器不允许启用 Swap。请在服务商面板启用 Swap 后重试。"
     fi
     if ! grep -qE '^/swapfile[[:space:]]' /etc/fstab 2>/dev/null; then
       printf '/swapfile none swap sw 0 0\n' >> /etc/fstab
@@ -229,6 +259,10 @@ download_binary(){
   local version="$1" tmp url libc_suffix="" member
   # Use disk-backed /var/tmp, not /tmp (often tmpfs). On 128 MiB VPS,
   # keeping both the 30 MiB archive and extracted binary in RAM can stall the host.
+  local tmp_free
+  tmp_free="$(df -Pm /var/tmp 2>/dev/null | awk 'NR==2 {print $4}')"
+  [[ "$tmp_free" =~ ^[0-9]+$ ]] || tmp_free="$(df -Pm / | awk 'NR==2 {print $4}')"
+  (( tmp_free >= 120 )) || { warn "/var/tmp 可用空间不足 120 MiB，取消下载以避免磁盘写满"; return 1; }
   tmp="$(mktemp -d /var/tmp/sing-box.XXXXXX)" || return 1
   # Alpine uses musl libc; download the matching official musl build.
   [[ "$OS_ID" == "alpine" ]] && libc_suffix="-musl"
@@ -362,8 +396,13 @@ EOF
 }
 tune_kernel(){
   say "应用基础网络优化（不强制修改不支持的内核参数）"
-  mkdir -p /etc/sysctl.d
-  cat >/etc/sysctl.d/99-sing-box-network.conf <<'SYS'
+  mkdir -p /etc/sysctl.d /var/backups/sing-box
+  local sysctl_file=/etc/sysctl.d/99-sing-box-network.conf
+  if [[ -e "$sysctl_file" && ! -e "${sysctl_file}.apa-arc.bak" ]]; then
+    cp -a "$sysctl_file" "${sysctl_file}.apa-arc.bak"
+    say "已备份原网络参数配置：${sysctl_file}.apa-arc.bak"
+  fi
+  cat >"$sysctl_file" <<'SYS'
 net.core.default_qdisc=fq
 net.ipv4.tcp_congestion_control=bbr
 net.core.rmem_max=2500000
@@ -520,6 +559,7 @@ main(){
   detect_os
   prepare_low_memory_host
   install_deps
+  tune_kernel
   detect_ips
   choose_host
   choose_port
@@ -537,7 +577,6 @@ main(){
   configure_service
   write_clients
   install_jd_command
-  tune_kernel
   install_update_timer
   show_result
 }
