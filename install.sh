@@ -68,8 +68,8 @@ install_deps(){
   local -a missing=()
   local pkg cmd
   # Check each required command first; only install packages whose commands are absent.
-  local -a required_cmds=(curl jq openssl tar gzip ip bash)
-  local -a package_names=(curl jq openssl tar gzip iproute2 bash)
+  local -a required_cmds=(curl jq openssl tar gzip ip bash ss)
+  local -a package_names=(curl jq openssl tar gzip iproute2 bash iproute2)
   for i in "${!required_cmds[@]}"; do
     cmd="${required_cmds[$i]}"
     if ! command -v "$cmd" >/dev/null 2>&1; then
@@ -81,7 +81,7 @@ install_deps(){
     missing+=(ca-certificates)
   fi
   if (("${#missing[@]}" == 0)); then
-    say "依赖检测完成：curl、jq、openssl、CA 证书、tar、gzip、ip、bash 均已存在，跳过依赖安装。"
+    say "依赖检测完成：curl、jq、openssl、CA 证书、tar、gzip、ip、ss、bash 均已存在，跳过依赖安装。"
     return 0
   fi
   say "缺少依赖：${missing[*]}；只安装缺少的组件。"
@@ -146,6 +146,20 @@ choose_host(){
   esac
   say "节点地址：$HOST（$IP_FAMILY）"
 }
+port_is_listening(){
+  local proto="$1" port="$2"
+  # Ignore this installer's own sing-box listener so rerunning the installer
+  # does not report its existing ports as conflicts.
+  ss -H -lntu -p 2>/dev/null | awk -v proto="$proto" -v port="$port" '
+    $1 == proto && $0 !~ /users:\(\("sing-box"/ {
+      addr=$5
+      sub(/^.*:/, "", addr)
+      if (addr == port) found=1
+    }
+    END { exit !found }
+  '
+}
+
 choose_port(){
   echo "端口分配方式："
   echo "1) 递进模式：输入 HY2 起始端口，VLESS/Trojan 自动 +10/+20"
@@ -185,7 +199,10 @@ choose_port(){
       die "选择无效，请输入 1 或 2"
       ;;
   esac
-  say "端口分配：HY2 UDP=$PORT，VLESS Reality TCP=$VLESS_PORT，Trojan TLS TCP=$TROJAN_PORT"
+  port_is_listening udp "$PORT" && die "HY2 UDP 端口 $PORT 已被其他程序占用"
+  port_is_listening tcp "$VLESS_PORT" && die "VLESS Reality TCP 端口 $VLESS_PORT 已被其他程序占用"
+  port_is_listening tcp "$TROJAN_PORT" && die "Trojan TLS TCP 端口 $TROJAN_PORT 已被其他程序占用"
+  say "端口分配：HY2 UDP=$PORT，VLESS Reality TCP=$VLESS_PORT，Trojan TLS TCP=$TROJAN_PORT（已检查监听冲突）"
 }
 choose_protocols(){
   say "将配置协议节点：VLESS Reality、Trojan TLS（端口由起始端口自动递增分配）"
@@ -225,6 +242,16 @@ latest_release(){
   curl -fsSL --retry 3 https://api.github.com/repos/SagerNet/sing-box/releases/latest |
     jq -er '.tag_name' | sed 's/^v//'
 }
+verify_release_asset(){
+  local version="$1" asset="$2" archive="$3" digest actual
+  digest="$(curl -fsSL --retry 3 --connect-timeout 15 \
+    "https://api.github.com/repos/SagerNet/sing-box/releases/tags/v${version}" |
+    jq -er --arg asset "$asset" '.assets[] | select(.name == $asset) | .digest')"
+  [[ "$digest" =~ ^sha256:[[:xdigit:]]{64}$ ]] || die "官方 Release 未提供有效 SHA256 摘要：$asset"
+  actual="$(openssl dgst -sha256 "$archive" | awk '{print $NF}')"
+  [[ "${actual,,}" == "${digest#sha256:}" ]] || die "SHA256 校验失败：$asset（文件可能损坏或被篡改）"
+  say "SHA256 校验通过：$asset"
+}
 download_binary(){
   local version="$1" tmp url libc_suffix="" member
   # Use disk-backed /var/tmp, not /tmp (often tmpfs). On 128 MiB VPS,
@@ -239,6 +266,7 @@ download_binary(){
     rm -rf "$tmp"
     return 1
   fi
+  verify_release_asset "$version" "sing-box-${version}-linux-${SB_ARCH}${libc_suffix}.tar.gz" "$tmp/sb.tar.gz"
   say "[2/4] 下载完成，检查压缩包完整性"
   if ! tar -tzf "$tmp/sb.tar.gz" >/dev/null; then
     warn "sing-box 压缩包损坏或不完整"
@@ -358,7 +386,7 @@ write_clients(){
   cat "$EXPORT_DIR/hy2.txt" "$EXPORT_DIR/vless-reality.txt" "$EXPORT_DIR/trojan.txt" > "$EXPORT_DIR/all-nodes.txt"
   [[ "$(wc -l < "$EXPORT_DIR/all-nodes.txt")" -eq 3 ]] || die "节点集合异常：预期 3 行有效节点"
   [[ -s "$EXPORT_DIR/all-nodes.txt" ]] || die "节点集合生成失败：all-nodes.txt 为空"
-  rm -f "$EXPORT_DIR/subscription.txt"
+  base64 < "$EXPORT_DIR/all-nodes.txt" | tr -d '\n' > "$EXPORT_DIR/subscription.txt"
   jq -n --arg host "$NODE_HOST" --argjson hp "$PORT" --arg hpass "$PASSWORD" --arg obfs "$OBFS_PASSWORD" --arg hsni "$SNI" --argjson insecure "$INSECURE" \
     --arg uuid "$VLESS_UUID" --argjson vp "$VLESS_PORT" --arg rsni "$REALITY_SNI" --arg rpub "$REALITY_PUBLIC" --arg rsid "$REALITY_SHORT_ID" \
     --arg tpass "$TROJAN_PASSWORD" --argjson tp "$TROJAN_PORT" \
@@ -398,7 +426,6 @@ proxies:
     password: "$TROJAN_PASSWORD"
     sni: $SNI
     skip-cert-verify: $INSECURE
-    server: $NODE_HOST
 EOF
   chmod 600 "$EXPORT_DIR"/*
 }
@@ -448,24 +475,31 @@ V="$(curl -fsSL --retry 3 https://api.github.com/repos/SagerNet/sing-box/release
 CUR="$("$BIN" version | awk 'NR==1{print $3}' | sed 's/^v//')"
 if [[ "$V" == "$CUR" ]]; then echo "sing-box 已是最新版本：$CUR"; exit 0; fi
 echo "准备更新 sing-box：$CUR -> $V"
-T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
+T="$(mktemp -d /var/tmp/sing-box-update.XXXXXX)"; trap 'rm -rf "$T"' EXIT
 URL="https://github.com/SagerNet/sing-box/releases/download/v$V/sing-box-$V-linux-$A$LIBC_SUFFIX.tar.gz"
-echo "[1/4] 下载 sing-box v$V"
+ASSET="sing-box-$V-linux-$A$LIBC_SUFFIX.tar.gz"
+echo "[1/5] 下载 sing-box v$V"
 curl -fL --retry 3 --connect-timeout 15 "$URL" -o "$T/sb.tgz"
-echo "[2/4] 检查压缩包完整性"
+echo "[2/5] 校验官方 SHA256 摘要"
+DIGEST="$(curl -fsSL --retry 3 --connect-timeout 15 "https://api.github.com/repos/SagerNet/sing-box/releases/tags/v$V" | jq -er --arg asset "$ASSET" '.assets[] | select(.name == $asset) | .digest')"
+[[ "$DIGEST" =~ ^sha256:[[:xdigit:]]{64}$ ]] || { echo "官方 Release 未提供有效 SHA256 摘要：$ASSET"; exit 1; }
+ACTUAL="$(openssl dgst -sha256 "$T/sb.tgz" | awk '{print $NF}')"
+[[ "${ACTUAL,,}" == "${DIGEST#sha256:}" ]] || { echo "SHA256 校验失败，停止更新"; exit 1; }
+echo "[3/5] 检查压缩包完整性"
 tar -tzf "$T/sb.tgz" >/dev/null
 M="sing-box-${V}-linux-${A}${LIBC_SUFFIX}/sing-box"
 tar -tzf "$T/sb.tgz" | grep -Fx "$M" >/dev/null || { echo "压缩包中未找到 sing-box：$M"; exit 1; }
-echo "[3/4] 直接提取二进制（不展开整个目录）"
+echo "[4/5] 直接提取二进制（不展开整个目录）"
 tar -xOzf "$T/sb.tgz" "$M" > "$T/sing-box.new"
 C="$T/sing-box.new"
 chmod 0755 "$C"
-echo "[4/4] 验证新二进制"
+echo "[5/5] 验证新二进制"
 "$C" version >/dev/null 2>&1 || { echo "新版本二进制无法在当前系统运行"; exit 1; }
 "$C" check -c "$CONF"
 STAMP="$(date +%Y%m%d%H%M%S)"
 cp -a "$BIN" "$BACK/sing-box.$STAMP"
-install -m 0755 "$C" "$BIN"
+install -m 0755 "$C" "${BIN}.new"
+mv -f "${BIN}.new" "$BIN"
 restart_service(){
   if command -v systemctl >/dev/null 2>&1; then
     systemctl restart sing-box && systemctl is-active --quiet sing-box
