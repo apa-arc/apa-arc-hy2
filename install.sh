@@ -81,7 +81,7 @@ install_deps(){
     missing+=(ca-certificates)
   fi
   if (("${#missing[@]}" == 0)); then
-    say "依赖检测完成：curl、jq、openssl、CA 证书、tar、gzip、ip、bash 均已存在，跳过依赖安装。"
+    say "依赖检测完成：curl、jq、openssl、CA 证书、tar、gzip、ip、ss、bash 均已存在，跳过依赖安装。"
     return 0
   fi
   say "缺少依赖：${missing[*]}；只安装缺少的组件。"
