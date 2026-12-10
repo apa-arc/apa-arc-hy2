@@ -64,6 +64,44 @@ detect_os(){
   case "$ARCH" in x86_64|amd64) SB_ARCH="amd64";; aarch64|arm64) SB_ARCH="arm64";; armv7l) SB_ARCH="armv7";; *) die "暂不支持 CPU 架构：$ARCH";; esac
   say "系统：$PRETTY_NAME；架构：$ARCH；包管理器：$PM"
 }
+# Preflight for very small VPS plans (e.g. 128 MiB RAM / 1 GiB disk).
+# A 256 MiB disk-backed swap is a safety net, not a substitute for real RAM.
+prepare_low_memory_host(){
+  local mem_mb avail_mb swap_total
+  mem_mb="$(awk '/MemTotal:/ {print int($2/1024)}' /proc/meminfo)"
+  avail_mb="$(df -Pm / | awk 'NR==2 {print $4}')"
+  swap_total="$(awk '/SwapTotal:/ {print int($2/1024)}' /proc/meminfo)"
+  say "资源检查：内存 ${mem_mb} MiB；根分区可用 ${avail_mb} MiB；现有 Swap ${swap_total} MiB"
+  (( mem_mb >= 80 )) || die "可用物理内存配置过低（检测到 ${mem_mb} MiB），停止安装以免系统失去响应。"
+  (( avail_mb >= 450 )) || die "根分区可用空间不足 450 MiB（当前 ${avail_mb} MiB）；请先清理磁盘。"
+  if (( mem_mb <= 160 && swap_total < 128 )); then
+    (( avail_mb >= 600 )) || die "128M 小内存机器需要额外 Swap，但磁盘可用空间不足 600 MiB；请先扩容或清理磁盘。"
+    if [[ -e /swapfile ]]; then
+      die "/swapfile 已存在但未被识别为活动 Swap；为避免覆盖数据，停止自动创建。"
+    fi
+    say "检测到小内存且没有 Swap，尝试创建 256 MiB 磁盘 Swap..."
+    if has fallocate; then
+      fallocate -l 256M /swapfile || die "创建 Swap 文件失败；请检查磁盘空间。"
+    else
+      dd if=/dev/zero of=/swapfile bs=1M count=256 status=none || die "创建 Swap 文件失败；请检查磁盘空间。"
+    fi
+    chmod 600 /swapfile
+    if ! mkswap /swapfile >/dev/null || ! swapon /swapfile; then
+      rm -f /swapfile
+      die "当前 VPS/容器不允许启用 Swap。128M 内存下不建议继续安装，请在服务商面板启用 Swap 后重试。"
+    fi
+    if ! grep -qE '^/swapfile[[:space:]]' /etc/fstab 2>/dev/null; then
+      printf '/swapfile none swap sw 0 0\n' >> /etc/fstab
+    fi
+    swap_total="$(awk '/SwapTotal:/ {print int($2/1024)}' /proc/meminfo)"
+    say "Swap 已启用：${swap_total} MiB（重启后自动挂载）"
+  elif (( swap_total > 0 )); then
+    say "检测到现有 Swap，保留不变。"
+  fi
+  if (( mem_mb <= 160 && swap_total < 128 )); then
+    die "小内存 VPS 没有足够 Swap，停止安装。"
+  fi
+}
 install_deps(){
   local -a missing=()
   local cmd
@@ -74,7 +112,7 @@ install_deps(){
   if (("${#missing[@]}" == 0)); then say "HY2 所需依赖均已存在，跳过依赖安装。"; return 0; fi
   say "只补齐 HY2 所需依赖：${missing[*]}"
   case "$PM" in
-    apt) export DEBIAN_FRONTEND=noninteractive; apt-get update -y; apt-get install -y "${missing[@]}" ;;
+    apt) export DEBIAN_FRONTEND=noninteractive; apt-get update -y; apt-get install -y --no-install-recommends "${missing[@]}"; apt-get clean; rm -rf /var/lib/apt/lists/* ;;
     apk) apk add --no-cache "${missing[@]}" ;;
     dnf) dnf install -y "${missing[@]}" ;;
     yum) yum install -y "${missing[@]}" ;;
@@ -480,6 +518,7 @@ show_result(){
 main(){
   need_root
   detect_os
+  prepare_low_memory_host
   install_deps
   detect_ips
   choose_host
