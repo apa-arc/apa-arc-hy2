@@ -14,9 +14,9 @@ bash <(curl -fsSL https://raw.githubusercontent.com/apa-arc/apa-arc-hy2/main/ins
 
 - 自动识别 Debian、Ubuntu、Alpine、RHEL/CentOS/Rocky/AlmaLinux/Fedora 系统及 CPU 架构
 - 自动检测公网 IPv4 / IPv6，并由用户选择可用的 IP 类型
-- 安装时只需输入一个起始端口：HY2 使用起始端口，VLESS Reality 自动递进 +10，Trojan TLS 自动递进 +20；校验端口范围并检查冲突
+- 安装时可使用递进端口或分别指定端口；按 TCP/UDP 协议检查现有监听冲突，并忽略本脚本已运行的 sing-box 监听
 - 支持域名 Let's Encrypt 证书（HTTP-01，需要 TCP 80 可访问）或自动生成带 IP SAN 的自签名证书
-- 自动获取并安装 sing-box 最新正式版
+- 自动获取并安装 sing-box 最新正式版；下载后校验 GitHub Release 提供的 SHA256 摘要，校验失败立即停止
 - 部署三种协议：Hysteria 2 + Salamander、VLESS Reality、Trojan TLS
 - VLESS Reality 自动生成密钥、UUID 和 short ID；Trojan 复用所选 TLS 证书
 - 分别输出三种协议的分享链接，并合并为 all-nodes.txt 节点集合
@@ -30,7 +30,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/apa-arc/apa-arc-hy2/main/ins
 安装后生成在服务器 `/root/sing-box/`：
 
 - `all-nodes.txt`：三种协议的完整节点链接集合
-- `subscription.txt`：Base64 编码订阅内容
+- `subscription.txt`：由三种节点链接合并生成的 Base64 编码订阅内容
 - `hy2.txt`：HY2 节点 URI
 - `vless-reality.txt`：VLESS Reality 节点 URI
 - `trojan.txt`：Trojan TLS 节点 URI
