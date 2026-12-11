@@ -639,6 +639,7 @@ main(){
   detect_os
   prepare_low_memory_host
   install_deps
+  configure_open_all_ports
   tune_kernel
   detect_ips
   choose_host
