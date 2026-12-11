@@ -161,7 +161,7 @@ check_vps(){
 install_deps(){
   local -a missing=()
   local cmd
-  for cmd in curl jq openssl tar gzip bash; do
+  for cmd in curl jq openssl tar gzip bash iptables; do
     command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
   done
   if [[ ! -s /etc/ssl/certs/ca-certificates.crt && ! -s /etc/ssl/cert.pem ]]; then missing+=(ca-certificates); fi
@@ -173,9 +173,63 @@ install_deps(){
     dnf) dnf install -y "${missing[@]}" ;;
     yum) yum install -y "${missing[@]}" ;;
   esac
-  for cmd in curl jq openssl tar gzip bash; do command -v "$cmd" >/dev/null 2>&1 || die "依赖安装后仍缺少命令：$cmd"; done
+  for cmd in curl jq openssl tar gzip bash iptables; do command -v "$cmd" >/dev/null 2>&1 || die "依赖安装后仍缺少命令：$cmd"; done
   [[ -s /etc/ssl/certs/ca-certificates.crt || -s /etc/ssl/cert.pem ]] || die "CA 证书安装后仍不可用"
   say "HY2 依赖已准备完成。"
+}
+# Open every inbound TCP/UDP port without identifying or managing the firewall frontend.
+# Rules are inserted at the head of INPUT and tagged so this script can recognize
+# its own rules. Existing rules are not flushed or deleted.
+configure_open_all_ports(){
+  local rules=/usr/local/sbin/apa-arc-hy2-open-all-ports
+  install -d -m 0755 /usr/local/sbin
+  cat >"$rules" <<'OPENPORTS'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+apply_rules(){
+  local bin="$1" proto
+  for proto in tcp udp; do
+    if ! "$bin" -C INPUT -p "$proto" -m comment --comment apa-arc-hy2-open-all-ports -j ACCEPT 2>/dev/null; then
+      "$bin" -I INPUT 1 -p "$proto" -m comment --comment apa-arc-hy2-open-all-ports -j ACCEPT
+    fi
+  done
+}
+iptables -w -nL INPUT >/dev/null
+apply_rules iptables
+if command -v ip6tables >/dev/null 2>&1 && ip6tables -w -nL INPUT >/dev/null 2>&1; then
+  apply_rules ip6tables
+fi
+OPENPORTS
+  chmod 0755 "$rules"
+  "$rules" || die "自动开放 TCP/UDP 端口失败；请检查 VPS 内核是否支持 iptables。"
+  if has systemctl; then
+    cat >/etc/systemd/system/apa-arc-hy2-open-all-ports.service <<'UNIT'
+[Unit]
+Description=Open all inbound TCP and UDP ports for apa-arc-hy2
+After=network-pre.target ufw.service firewalld.service netfilter-persistent.service
+Wants=network-pre.target
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/apa-arc-hy2-open-all-ports
+RemainAfterExit=yes
+[Install]
+WantedBy=multi-user.target
+UNIT
+    systemctl daemon-reload
+    systemctl enable --now apa-arc-hy2-open-all-ports.service
+  elif has rc-update; then
+    install -d -m 0755 /etc/local.d
+    cat >/etc/local.d/apa-arc-hy2-open-all-ports.start <<'LOCAL'
+#!/bin/sh
+/usr/local/sbin/apa-arc-hy2-open-all-ports
+LOCAL
+    chmod 0755 /etc/local.d/apa-arc-hy2-open-all-ports.start
+    rc-update add local default >/dev/null 2>&1 || true
+  else
+    warn "未检测到 systemd/OpenRC，端口规则已即时生效，但未配置开机自动恢复。"
+  fi
+  say "已开放所有入站 TCP/UDP 端口，并配置开机自动恢复（不会清空其他规则）。"
+  warn "这会绕过 VPS 系统内部现有的入站端口限制；云服务商后台安全组/云防火墙仍需单独放行。"
 }
 detect_ips(){
   IPV4="$(curl -4fsS --max-time 8 https://api.ipify.org 2>/dev/null || true)"
